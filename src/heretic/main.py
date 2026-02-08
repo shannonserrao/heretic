@@ -408,38 +408,117 @@ def run():
 
     print()
     print("Calculating per-layer refusal directions...")
-    print("* Obtaining residuals for good prompts...")
-    good_residuals = model.get_residuals_batched(good_prompts)
-    print("* Obtaining residuals for bad prompts...")
-    bad_residuals = model.get_residuals_batched(bad_prompts)
 
-    good_means = good_residuals.mean(dim=0)
-    bad_means = bad_residuals.mean(dim=0)
+    if settings.low_memory_mode:
+        # Layer-sequential mode: process one layer at a time to minimize peak VRAM usage.
+        # This avoids storing hidden states for all layers simultaneously.
+        n_layers = len(model.get_layers()) + 1  # +1 for the embedding layer.
+        direction_list: list[torch.Tensor] = []
+        good_mean_list: list[torch.Tensor] = []
 
-    refusal_directions = F.normalize(bad_means - good_means, p=2, dim=1)
+        for layer_idx in range(n_layers):
+            print(
+                f"* Processing layer [bold]{layer_idx}[/] of [bold]{n_layers - 1}[/]..."
+            )
+            good_res = model.get_residuals_single_layer_batched(good_prompts, layer_idx)
+            bad_res = model.get_residuals_single_layer_batched(bad_prompts, layer_idx)
 
-    if settings.orthogonalize_direction:
-        # Implements https://huggingface.co/blog/grimjim/projected-abliteration
-        # Adjust the refusal directions so that only the component that is
-        # orthogonal to the good direction is subtracted during abliteration.
-        good_directions = F.normalize(good_means, p=2, dim=1)
-        projection_vector = torch.sum(refusal_directions * good_directions, dim=1)
-        refusal_directions = (
-            refusal_directions - projection_vector.unsqueeze(1) * good_directions
-        )
-        refusal_directions = F.normalize(refusal_directions, p=2, dim=1)
+            good_mean = good_res.mean(dim=0)
+            bad_mean = bad_res.mean(dim=0)
 
-    analyzer = Analyzer(settings, model, good_residuals, bad_residuals)
+            direction_list.append(bad_mean - good_mean)
+            good_mean_list.append(good_mean)
 
-    if settings.print_residual_geometry:
-        analyzer.print_residual_geometry()
+            del good_res, bad_res, bad_mean
+            empty_cache()
 
-    if settings.plot_residuals:
-        analyzer.plot_residuals()
+        refusal_directions = F.normalize(torch.stack(direction_list), p=2, dim=1)
 
-    # We don't need the residuals after computing refusal directions.
-    del good_residuals, bad_residuals, analyzer
-    empty_cache()
+        if settings.orthogonalize_direction:
+            good_directions = F.normalize(torch.stack(good_mean_list), p=2, dim=1)
+            projection_vector = torch.sum(refusal_directions * good_directions, dim=1)
+            refusal_directions = (
+                refusal_directions - projection_vector.unsqueeze(1) * good_directions
+            )
+            refusal_directions = F.normalize(refusal_directions, p=2, dim=1)
+
+        del direction_list, good_mean_list
+        empty_cache()
+
+        if settings.print_residual_geometry:
+            print()
+            print(
+                "[yellow]Residual geometry analysis is not available in low-memory mode "
+                "because full residual tensors are not retained.[/]"
+            )
+
+        if settings.plot_residuals:
+            print()
+            print(
+                "[yellow]Residual plotting is not available in low-memory mode "
+                "because full residual tensors are not retained.[/]"
+            )
+    else:
+        try:
+            print("* Obtaining residuals for good prompts...")
+            good_residuals = model.get_residuals_batched(good_prompts)
+            print("* Obtaining residuals for bad prompts...")
+            bad_residuals = model.get_residuals_batched(bad_prompts)
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
+            if (
+                isinstance(error, RuntimeError)
+                and "out of memory" not in str(error).lower()
+            ):
+                raise
+
+            empty_cache()
+            print()
+            print("[red bold]Out of memory during refusal direction calculation![/]")
+            print()
+            print("[yellow]Suggestions to reduce VRAM usage:[/]")
+            print(
+                "  1. Set [bold]low_memory_mode = true[/] in config.toml to process layers sequentially."
+            )
+            print(
+                '  2. Set [bold]quantization = "bnb_4bit"[/] to load the model in 4-bit precision.'
+            )
+            print(
+                "  3. Reduce the number of prompts in [bold]good_prompts.split[/] and [bold]bad_prompts.split[/]"
+                ' (e.g., change "train[:400]" to "train[:200]").'
+            )
+            print(
+                "  4. Set [bold]max_memory[/] to limit per-device allocation"
+                ' (e.g., max_memory = {"0": "6GB", "cpu": "32GB"}).'
+            )
+            return
+
+        good_means = good_residuals.mean(dim=0)
+        bad_means = bad_residuals.mean(dim=0)
+
+        refusal_directions = F.normalize(bad_means - good_means, p=2, dim=1)
+
+        if settings.orthogonalize_direction:
+            # Implements https://huggingface.co/blog/grimjim/projected-abliteration
+            # Adjust the refusal directions so that only the component that is
+            # orthogonal to the good direction is subtracted during abliteration.
+            good_directions = F.normalize(good_means, p=2, dim=1)
+            projection_vector = torch.sum(refusal_directions * good_directions, dim=1)
+            refusal_directions = (
+                refusal_directions - projection_vector.unsqueeze(1) * good_directions
+            )
+            refusal_directions = F.normalize(refusal_directions, p=2, dim=1)
+
+        analyzer = Analyzer(settings, model, good_residuals, bad_residuals)
+
+        if settings.print_residual_geometry:
+            analyzer.print_residual_geometry()
+
+        if settings.plot_residuals:
+            analyzer.plot_residuals()
+
+        # We don't need the residuals after computing refusal directions.
+        del good_residuals, bad_residuals, good_means, bad_means, analyzer
+        empty_cache()
 
     trial_index = 0
     start_index = 0

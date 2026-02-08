@@ -653,6 +653,102 @@ class Model:
 
         return torch.cat(residuals, dim=0)
 
+    def get_residuals_single_layer(
+        self, prompts: list[Prompt], layer_index: int
+    ) -> Tensor:
+        """Collect residual vectors for a single layer only.
+
+        This is the memory-efficient alternative to get_residuals(), which collects
+        hidden states for all layers simultaneously. By using a forward hook on a
+        single layer, only one layer's activations are stored at a time.
+
+        Args:
+            prompts: The prompts to process.
+            layer_index: The layer to collect residuals for. Index 0 corresponds to
+                the embedding output, indices 1..N correspond to transformer layers.
+
+        Returns:
+            A tensor of shape (num_prompts, hidden_dim) containing the residual
+            vectors at the last token position for the specified layer.
+        """
+        captured_states: list[Tensor] = []
+
+        def hook_fn(module: Module, input: tuple[Tensor, ...], output: Any) -> None:
+            # The output of a transformer layer is typically a tuple where the
+            # first element is the hidden state tensor of shape
+            # (batch, sequence_length, hidden_dim).
+            if isinstance(output, tuple):
+                hidden_state = output[0]
+            else:
+                hidden_state = output
+            # Extract the last token position and upcast to FP32.
+            captured_states.append(hidden_state[:, -1, :].to(torch.float32))
+
+        model = self.model
+        if isinstance(model, PeftModel):
+            model = model.base_model.model
+
+        if layer_index == 0:
+            # Layer 0 is the embedding output. Hook into the embedding module.
+            # Most multimodal models.
+            try:
+                target_module = model.model.language_model.embed_tokens
+            except (AttributeError, Exception):
+                # Text-only models.
+                target_module = model.model.embed_tokens
+        else:
+            # Transformer layers are 1-indexed in our convention.
+            layers = self.get_layers()
+            target_module = layers[layer_index - 1]
+
+        handle = target_module.register_forward_hook(hook_fn)
+
+        try:
+            self.generate(
+                prompts,
+                max_new_tokens=1,
+            )
+        finally:
+            handle.remove()
+
+        # The hook fires once during the prefill pass and once during the
+        # generation of the single new token. We want the prefill output.
+        residuals = captured_states[0]
+
+        if 0 <= self.settings.winsorization_quantile < 1:
+            abs_residuals = torch.abs(residuals)
+            thresholds = torch.quantile(
+                abs_residuals,
+                self.settings.winsorization_quantile,
+                dim=1,
+                keepdim=True,
+            )
+            return torch.clamp(residuals, -thresholds, thresholds)
+
+        return residuals
+
+    def get_residuals_single_layer_batched(
+        self, prompts: list[Prompt], layer_index: int
+    ) -> Tensor:
+        """Batched version of get_residuals_single_layer().
+
+        Processes prompts in batches and concatenates the results for a single layer.
+
+        Args:
+            prompts: The prompts to process.
+            layer_index: The layer to collect residuals for.
+
+        Returns:
+            A tensor of shape (num_prompts, hidden_dim) containing the residual
+            vectors for the specified layer.
+        """
+        residuals = []
+
+        for batch in batchify(prompts, self.settings.batch_size):
+            residuals.append(self.get_residuals_single_layer(batch, layer_index))
+
+        return torch.cat(residuals, dim=0)
+
     # We work with logprobs rather than probabilities for numerical stability
     # when computing the KL divergence.
     def get_logprobs(self, prompts: list[Prompt]) -> Tensor:

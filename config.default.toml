@@ -26,6 +26,11 @@ device_map = "auto"
 # Maximum memory to allocate per device.
 # max_memory = {"0": "20GB", "cpu": "64GB"}
 
+# Whether to use memory-efficient layer-sequential processing for refusal direction
+# calculation. Enable this if you encounter out-of-memory errors during the residual
+# collection phase.
+low_memory_mode = false
+
 # Number of input sequences to process in parallel (0 = auto).
 batch_size = 0  # auto
 

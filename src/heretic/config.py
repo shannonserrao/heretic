@@ -110,6 +110,14 @@ class Settings(BaseSettings):
         description='Maximum memory to allocate per device (e.g., {"0": "20GB", "cpu": "64GB"}).',
     )
 
+    low_memory_mode: bool = Field(
+        default=False,
+        description=(
+            "Whether to use memory-efficient layer-sequential processing for refusal direction calculation. "
+            "Enable this if you encounter out-of-memory errors during the residual collection phase."
+        ),
+    )
+
     trust_remote_code: bool | None = Field(
         default=None,
         description="Whether to trust remote code when loading the model.",
