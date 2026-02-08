@@ -30,7 +30,7 @@ from transformers.generation import (
 )
 
 from .config import QuantizationMethod, RowNormalization, Settings
-from .utils import Prompt, batchify, empty_cache, print
+from .utils import Prompt, batchify, empty_cache, print, print_memory_usage
 
 
 def get_model_class(
@@ -649,9 +649,69 @@ class Model:
         residuals = []
 
         for batch in batchify(prompts, self.settings.batch_size):
-            residuals.append(self.get_residuals(batch))
+            batch_residuals = self.get_residuals(batch)
 
-        return torch.cat(residuals, dim=0)
+            # Offload to CPU if requested to save GPU memory
+            if self.settings.cpu_offload_residuals:
+                batch_residuals = batch_residuals.cpu()
+
+            residuals.append(batch_residuals)
+
+        result = torch.cat(residuals, dim=0)
+
+        # Move back to GPU if we offloaded
+        if self.settings.cpu_offload_residuals and torch.cuda.is_available():
+            result = result.to(self.model.device)
+
+        return result
+
+    def get_residuals_batched_streaming(self, prompts: list[Prompt]) -> tuple[Tensor, Tensor]:
+        """
+        Compute mean residuals for prompts in a memory-efficient streaming fashion.
+
+        Instead of storing all residuals in memory, this computes the mean
+        incrementally using Welford's online algorithm. This significantly
+        reduces memory usage when working with large datasets.
+
+        Returns:
+            tuple[Tensor, Tensor]: (mean_residuals, count) where mean_residuals
+                has shape (n_layers+1, hidden_size) and count is the number of prompts processed
+        """
+        num_layers = len(self.get_layers()) + 1  # +1 for embeddings
+        mean = None
+        count = 0
+
+        for batch in batchify(prompts, self.settings.batch_size):
+            batch_residuals = self.get_residuals(batch)
+
+            # Move to CPU if requested to save memory
+            if self.settings.cpu_offload_residuals:
+                batch_residuals = batch_residuals.cpu()
+
+            # Welford's online algorithm for numerically stable mean computation
+            # See: https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Welford's_online_algorithm
+            batch_size = batch_residuals.shape[0]
+
+            if mean is None:
+                # Initialize on first batch
+                mean = batch_residuals.mean(dim=0)
+                count = batch_size
+            else:
+                # Update mean incrementally
+                for i in range(batch_size):
+                    count += 1
+                    delta = batch_residuals[i] - mean
+                    mean = mean + delta / count
+
+            # Free memory immediately after processing each batch
+            del batch_residuals
+            empty_cache()
+
+        # Move back to GPU if we offloaded and mean exists
+        if mean is not None and self.settings.cpu_offload_residuals and torch.cuda.is_available():
+            mean = mean.to(self.model.device)
+
+        return mean, count
 
     # We work with logprobs rather than probabilities for numerical stability
     # when computing the KL divergence.

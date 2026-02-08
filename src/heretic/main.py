@@ -408,13 +408,63 @@ def run():
 
     print()
     print("Calculating per-layer refusal directions...")
-    print("* Obtaining residuals for good prompts...")
-    good_residuals = model.get_residuals_batched(good_prompts)
-    print("* Obtaining residuals for bad prompts...")
-    bad_residuals = model.get_residuals_batched(bad_prompts)
 
-    good_means = good_residuals.mean(dim=0)
-    bad_means = bad_residuals.mean(dim=0)
+    # Try to compute residuals, fall back to low-memory mode on OOM
+    oom_occurred = False
+    good_residuals = None
+    bad_residuals = None
+    good_means = None
+    bad_means = None
+
+    try:
+        if settings.low_memory_mode:
+            print("* [yellow]Low-memory mode enabled - computing residuals incrementally[/]")
+            print("* Computing mean residuals for good prompts...")
+            good_means, _ = model.get_residuals_batched_streaming(good_prompts)
+            print("* Computing mean residuals for bad prompts...")
+            bad_means, _ = model.get_residuals_batched_streaming(bad_prompts)
+            print_memory_usage()
+        else:
+            print("* Obtaining residuals for good prompts...")
+            good_residuals = model.get_residuals_batched(good_prompts)
+            print("* Obtaining residuals for bad prompts...")
+            bad_residuals = model.get_residuals_batched(bad_prompts)
+
+            good_means = good_residuals.mean(dim=0)
+            bad_means = bad_residuals.mean(dim=0)
+    except torch.cuda.OutOfMemoryError as e:
+        oom_occurred = True
+        print()
+        print("[bold red]CUDA Out of Memory Error detected during refusal direction calculation![/]")
+        print()
+        print("[yellow]The model's activation states are too large for your available VRAM.[/]")
+        print()
+        print("[bold]Suggestions to fix this:[/]")
+        print("  1. Enable [bold]--low-memory-mode[/] to compute residuals incrementally")
+        print("  2. Enable [bold]--cpu-offload-residuals[/] to offload activations to system RAM")
+        print("  3. Use [bold]--quantization bnb_4bit[/] to load the model in 4-bit precision")
+        print("  4. Reduce [bold]--batch-size[/] to process fewer prompts at once")
+        print("  5. Use fewer prompts in your dataset (adjust good_prompts.split and bad_prompts.split)")
+        print()
+        print("[cyan]Automatically retrying with low-memory mode enabled...[/]")
+        print()
+
+        # Clean up any partial allocations
+        if good_residuals is not None:
+            del good_residuals
+        if bad_residuals is not None:
+            del bad_residuals
+        empty_cache()
+
+        # Retry with low-memory mode
+        settings.low_memory_mode = True
+        print("* Computing mean residuals for good prompts (low-memory mode)...")
+        good_means, _ = model.get_residuals_batched_streaming(good_prompts)
+        print("* Computing mean residuals for bad prompts (low-memory mode)...")
+        bad_means, _ = model.get_residuals_batched_streaming(bad_prompts)
+        print()
+        print("[green]Successfully computed refusal directions using low-memory mode![/]")
+        print_memory_usage()
 
     refusal_directions = F.normalize(bad_means - good_means, p=2, dim=1)
 
@@ -429,17 +479,26 @@ def run():
         )
         refusal_directions = F.normalize(refusal_directions, p=2, dim=1)
 
-    analyzer = Analyzer(settings, model, good_residuals, bad_residuals)
+    # Only create analyzer if we have full residuals (not in low-memory mode)
+    # In low-memory mode, we only computed means, not individual residuals
+    if good_residuals is not None and bad_residuals is not None:
+        analyzer = Analyzer(settings, model, good_residuals, bad_residuals)
 
-    if settings.print_residual_geometry:
-        analyzer.print_residual_geometry()
+        if settings.print_residual_geometry:
+            analyzer.print_residual_geometry()
 
-    if settings.plot_residuals:
-        analyzer.plot_residuals()
+        if settings.plot_residuals:
+            analyzer.plot_residuals()
 
-    # We don't need the residuals after computing refusal directions.
-    del good_residuals, bad_residuals, analyzer
-    empty_cache()
+        # We don't need the residuals after computing refusal directions.
+        del good_residuals, bad_residuals, analyzer
+        empty_cache()
+    else:
+        # In low-memory mode, we can't do geometry analysis or plotting
+        if settings.print_residual_geometry or settings.plot_residuals:
+            print()
+            print("[yellow]Note: Residual geometry analysis and plotting are not available in low-memory mode.[/]")
+            print("[yellow]To enable these features, run without --low-memory-mode (requires more VRAM).[/]")
 
     trial_index = 0
     start_index = 0

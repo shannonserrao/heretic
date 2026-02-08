@@ -213,6 +213,25 @@ class Settings(BaseSettings):
         ),
     )
 
+    low_memory_mode: bool = Field(
+        default=False,
+        description=(
+            "Enable low-memory mode for refusal direction calculation. "
+            "When enabled, residuals are computed incrementally without storing all activations in VRAM. "
+            "This reduces memory usage at the cost of slightly longer computation time. "
+            "Automatically enabled if CUDA OOM is detected."
+        ),
+    )
+
+    cpu_offload_residuals: bool = Field(
+        default=False,
+        description=(
+            "Offload residuals to CPU memory during calculation. "
+            "This can help avoid OOM errors on GPUs with limited VRAM, "
+            "but may slow down computation due to CPU-GPU data transfer overhead."
+        ),
+    )
+
     n_trials: int = Field(
         default=200,
         description="Number of abliteration trials to run during optimization.",
